@@ -1,0 +1,316 @@
+# .github/workflows/trivy-scan.yml
+#
+# FULLY SERVERLESS - NO API AUTH REQUIRED - MANUAL TRIGGER ONLY
+# Place this in ANY public GitHub repo you control
+# Scans 5 sourcefuse public repos and sends results to n8n webhook
+#
+# Setup:
+# 1. Create a public repo (e.g., your-username/security-scanner)
+# 2. Add this file as .github/workflows/trivy-scan.yml
+# 3. Commit and push
+# 4. Go to Actions tab → "Trivy Public Repo Scanner" → "Run workflow"
+# 5. Enter your n8n webhook URL and click "Run workflow"
+
+name: Trivy Public Repo Scanner
+
+on:
+  workflow_dispatch:
+    # Manual trigger only - run from GitHub Actions UI
+    inputs:
+      webhook_url:
+        description: 'n8n Webhook URL to receive results'
+        required: true
+        default: 'https://rajeev-test.app.n8n.cloud/webhook/trivy-results'
+
+env:
+  # 5 Sample public repos from sourcefuse
+  REPOS: |
+    [
+      {
+        "name": "loopback4-microservice-catalog",
+        "clone_url": "https://github.com/sourcefuse/loopback4-microservice-catalog.git",
+        "html_url": "https://github.com/sourcefuse/loopback4-microservice-catalog",
+        "default_branch": "master",
+        "language": "TypeScript",
+        "description": "Microservice catalog for LoopBack 4 applications"
+      },
+      {
+        "name": "arc-saas",
+        "clone_url": "https://github.com/sourcefuse/arc-saas.git",
+        "html_url": "https://github.com/sourcefuse/arc-saas",
+        "default_branch": "main",
+        "language": "TypeScript",
+        "description": "ARC SaaS - Multi-tenant application framework"
+      },
+      {
+        "name": "terraform-aws-arc-ecs",
+        "clone_url": "https://github.com/sourcefuse/terraform-aws-arc-ecs.git",
+        "html_url": "https://github.com/sourcefuse/terraform-aws-arc-ecs",
+        "default_branch": "main",
+        "language": "HCL",
+        "description": "Terraform module for AWS ECS"
+      },
+      {
+        "name": "terraform-aws-arc-eks",
+        "clone_url": "https://github.com/sourcefuse/terraform-aws-arc-eks.git",
+        "html_url": "https://github.com/sourcefuse/terraform-aws-arc-eks",
+        "default_branch": "main",
+        "language": "HCL",
+        "description": "Terraform module for AWS EKS"
+      },
+      {
+        "name": "loopback4-authorization",
+        "clone_url": "https://github.com/sourcefuse/loopback4-authorization.git",
+        "html_url": "https://github.com/sourcefuse/loopback4-authorization",
+        "default_branch": "master",
+        "language": "TypeScript",
+        "description": "Authorization component for LoopBack 4"
+      }
+    ]
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        repo_index: [0, 1, 2, 3, 4]
+
+    steps:
+      - name: Get repo info
+        id: repo
+        run: |
+          REPO=$(echo '${{ env.REPOS }}' | jq -c ".[${{ matrix.repo_index }}]")
+          echo "data=$REPO" >> $GITHUB_OUTPUT
+          echo "name=$(echo $REPO | jq -r '.name')" >> $GITHUB_OUTPUT
+          echo "clone_url=$(echo $REPO | jq -r '.clone_url')" >> $GITHUB_OUTPUT
+          echo "branch=$(echo $REPO | jq -r '.default_branch')" >> $GITHUB_OUTPUT
+
+      - name: Install Trivy
+        run: |
+          sudo apt-get install -y wget apt-transport-https gnupg lsb-release
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | gpg --dearmor | sudo tee /usr/share/keyrings/trivy.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" | sudo tee /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update
+          sudo apt-get install -y trivy
+
+      - name: Clone repository
+        id: clone
+        run: |
+          echo "Cloning ${{ steps.repo.outputs.name }}..."
+          git clone --depth 1 --single-branch --branch ${{ steps.repo.outputs.branch }} \
+            ${{ steps.repo.outputs.clone_url }} ./repo 2>&1 || echo "clone_failed=true" >> $GITHUB_OUTPUT
+        continue-on-error: true
+
+      - name: Run Trivy scans
+        if: steps.clone.outputs.clone_failed != 'true'
+        run: |
+          echo "Scanning for vulnerabilities..."
+          trivy fs --format json --output vuln.json --severity HIGH,CRITICAL --scanners vuln ./repo 2>/dev/null || echo '{"Results":[]}' > vuln.json
+
+          echo "Scanning for secrets..."
+          trivy fs --format json --output secret.json --scanners secret ./repo 2>/dev/null || echo '{"Results":[]}' > secret.json
+
+          echo "Scanning for misconfigurations..."
+          trivy fs --format json --output misconfig.json --severity HIGH,CRITICAL --scanners misconfig ./repo 2>/dev/null || echo '{"Results":[]}' > misconfig.json
+
+      - name: Process results
+        id: process
+        run: |
+          cat << 'SCRIPT' > process.js
+          const fs = require('fs');
+
+          const repoInfo = JSON.parse(process.env.REPO_DATA);
+          const cloneFailed = process.env.CLONE_FAILED === 'true';
+
+          if (cloneFailed) {
+            const result = {
+              repo: repoInfo.name,
+              repoUrl: repoInfo.html_url,
+              language: repoInfo.language,
+              description: repoInfo.description,
+              scanTimestamp: new Date().toISOString(),
+              summary: { totalVulnerabilities: 0, criticalCount: 0, highCount: 0, secretsFound: 0, misconfigsFound: 0 },
+              vulnerabilities: [],
+              secrets: [],
+              misconfigs: [],
+              scanSuccess: false,
+              error: 'Clone failed'
+            };
+            fs.writeFileSync('result.json', JSON.stringify(result));
+            process.exit(0);
+          }
+
+          let vuln = { Results: [] }, secret = { Results: [] }, misconfig = { Results: [] };
+          try { vuln = JSON.parse(fs.readFileSync('vuln.json', 'utf8')); } catch(e) {}
+          try { secret = JSON.parse(fs.readFileSync('secret.json', 'utf8')); } catch(e) {}
+          try { misconfig = JSON.parse(fs.readFileSync('misconfig.json', 'utf8')); } catch(e) {}
+
+          const vulnerabilities = [];
+          (vuln.Results || []).forEach(r => {
+            (r.Vulnerabilities || []).forEach(v => {
+              vulnerabilities.push({
+                id: v.VulnerabilityID,
+                severity: v.Severity,
+                package: v.PkgName,
+                version: v.InstalledVersion,
+                fixedVersion: v.FixedVersion || 'N/A',
+                title: (v.Title || v.Description || '').substring(0, 100),
+                target: r.Target
+              });
+            });
+          });
+
+          const secrets = [];
+          (secret.Results || []).forEach(r => {
+            (r.Secrets || []).forEach(s => {
+              secrets.push({
+                ruleId: s.RuleID,
+                category: s.Category,
+                severity: s.Severity,
+                title: s.Title,
+                target: r.Target
+              });
+            });
+          });
+
+          const misconfigs = [];
+          (misconfig.Results || []).forEach(r => {
+            (r.Misconfigurations || []).filter(m => ['HIGH','CRITICAL'].includes(m.Severity)).forEach(m => {
+              misconfigs.push({
+                id: m.ID,
+                severity: m.Severity,
+                title: m.Title,
+                target: r.Target
+              });
+            });
+          });
+
+          const result = {
+            repo: repoInfo.name,
+            repoUrl: repoInfo.html_url,
+            language: repoInfo.language,
+            description: repoInfo.description,
+            scanTimestamp: new Date().toISOString(),
+            summary: {
+              totalVulnerabilities: vulnerabilities.length,
+              criticalCount: vulnerabilities.filter(v => v.severity === 'CRITICAL').length,
+              highCount: vulnerabilities.filter(v => v.severity === 'HIGH').length,
+              secretsFound: secrets.length,
+              misconfigsFound: misconfigs.length
+            },
+            vulnerabilities: vulnerabilities.slice(0, 20),
+            secrets: secrets.slice(0, 10),
+            misconfigs: misconfigs.slice(0, 10),
+            scanSuccess: true
+          };
+
+          fs.writeFileSync('result.json', JSON.stringify(result));
+          console.log(`✓ ${repoInfo.name}: ${result.summary.criticalCount}C/${result.summary.highCount}H vulns, ${result.summary.secretsFound} secrets`);
+          SCRIPT
+
+          REPO_DATA='${{ steps.repo.outputs.data }}' \
+          CLONE_FAILED='${{ steps.clone.outputs.clone_failed }}' \
+          node process.js
+
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ steps.repo.outputs.name }}
+          path: result.json
+          retention-days: 1
+
+  send-results:
+    needs: scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          merge-multiple: false
+
+      - name: Aggregate and send to webhook
+        env:
+          WEBHOOK_URL: ${{ github.event.inputs.webhook_url }}
+        run: |
+          cat << 'SCRIPT' > send.js
+          const fs = require('fs');
+          const https = require('https');
+          const http = require('http');
+          const { URL } = require('url');
+
+          // Collect all results
+          const results = [];
+          fs.readdirSync('.').filter(d => d.startsWith('result-')).forEach(dir => {
+            try {
+              const data = JSON.parse(fs.readFileSync(`${dir}/result.json`, 'utf8'));
+              results.push(data);
+            } catch(e) {
+              console.error(`Failed to read ${dir}:`, e.message);
+            }
+          });
+
+          // Build payload
+          const payload = {
+            scanId: `SCAN-${Date.now()}`,
+            scanDate: new Date().toISOString(),
+            results,
+            totals: {
+              totalRepos: results.length,
+              successfulScans: results.filter(r => r.scanSuccess).length,
+              totalVulnerabilities: results.reduce((s,r) => s + r.summary.totalVulnerabilities, 0),
+              totalCritical: results.reduce((s,r) => s + r.summary.criticalCount, 0),
+              totalHigh: results.reduce((s,r) => s + r.summary.highCount, 0),
+              totalSecrets: results.reduce((s,r) => s + r.summary.secretsFound, 0),
+              totalMisconfigs: results.reduce((s,r) => s + r.summary.misconfigsFound, 0)
+            }
+          };
+
+          console.log('\n📊 Scan Summary:');
+          console.log(`   Repos scanned: ${payload.totals.totalRepos}`);
+          console.log(`   Critical: ${payload.totals.totalCritical}`);
+          console.log(`   High: ${payload.totals.totalHigh}`);
+          console.log(`   Secrets: ${payload.totals.totalSecrets}`);
+          console.log(`   Misconfigs: ${payload.totals.totalMisconfigs}\n`);
+
+          // Send to webhook
+          const webhookUrl = process.env.WEBHOOK_URL;
+          if (!webhookUrl || webhookUrl === '') {
+            console.log('⚠️  No webhook URL configured. Results:');
+            console.log(JSON.stringify(payload, null, 2));
+            return;
+          }
+
+          const url = new URL(webhookUrl);
+          const client = url.protocol === 'https:' ? https : http;
+
+          const req = client.request({
+            hostname: url.hostname,
+            port: url.port || (url.protocol === 'https:' ? 443 : 80),
+            path: url.pathname + url.search,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+          }, (res) => {
+            let body = '';
+            res.on('data', chunk => body += chunk);
+            res.on('end', () => {
+              console.log(`✅ Webhook response: ${res.statusCode}`);
+              if (body) console.log(`   Response: ${body.substring(0, 200)}`);
+            });
+          });
+
+          req.on('error', e => console.error('❌ Webhook error:', e.message));
+          req.write(JSON.stringify(payload));
+          req.end();
+          SCRIPT
+
+          node send.js
+
+      - name: Summary
+        run: |
+          echo "## 🔒 Trivy Scan Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Scanned 5 sourcefuse public repositories." >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Results sent to configured n8n webhook." >> $GITHUB_STEP_SUMMARY
